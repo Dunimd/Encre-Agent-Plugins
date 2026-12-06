@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+# Copyright © 2025-2026 Wenze Wei. All Rights Reserved.
+#
+# This file is part of Encre Agent.
+# The Encre Agent project belongs to the Dunimd Team.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# You may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# DISCLAIMER: Users must comply with applicable AI regulations.
+# Non-compliance may result in service termination or legal liability.
+
+from __future__ import annotations
+
+"""Plugin registration for the ea-connector-photon connector.
+
+This module declares ``_PhotonConnectorPlugin``, an ``EncrePlugin`` subclass that
+carries the manifest metadata and registers the Photon adapter spec through the
+gateway-adapter surface (``context.gateway_adapters.register``) when the plugin
+is activated.
+
+``create_plugin`` is the entry point the plugin loader calls; it returns a fully
+configured instance so callers never need to know about the internal
+``_PhotonConnectorPlugin`` class.
+"""
+
+from encre.pluginapi import EncrePlugin, GatewayAdapterSpec, Platform, PluginManifest, PluginSource
+
+from .adapter import (
+    _MAX_MESSAGE_LENGTH,
+    _build_adapter,
+    check_requirements,
+    validate_config,
+)
+
+#: Adapter spec bridged into the platform registry at activation time. It carries
+#: ``plugin_name`` for ownership display and teardown filtering, and the gateway
+#: runner's ``sync_plugin_adapters`` promotes it into a first-class
+#: ``PlatformEntry``. ``ui`` is the declarative connector-card definition
+#: consumed by the Encre Agent Desktop settings panel, where label and
+#: placeholder keys are locale keys rather than literal text.
+PHOTON_ADAPTER_SPEC = GatewayAdapterSpec(
+    name="photon",
+    label="Photon",
+    platform=Platform.PHOTON,
+    adapter_factory=_build_adapter,
+    check_fn=check_requirements,
+    validate_config=validate_config,
+    required_env=["PHOTON_PROJECT_ID", "PHOTON_PROJECT_SECRET"],
+    max_message_length=_MAX_MESSAGE_LENGTH,
+    emoji="🍎",
+    plugin_name="ea-connector-photon",
+    ui={
+        "name": "Photon",
+        "desc": "Connect to the Photon social platform for messaging and interaction",
+        "qr": False,
+        "auth": {
+            "permissions": [
+                {
+                    "icon": "message-circle",
+                    "labelKey": "connector.permMsg",
+                    "descKey": "connector.permMsgDesc",
+                },
+                {
+                    "icon": "key-round",
+                    "labelKey": "connector.permCfg",
+                    "descKey": "connector.permCfgDesc",
+                },
+            ],
+        },
+        "fields": [
+            {
+                "key": "api_url",
+                "labelKey": "fieldApiUrl",
+                "type": "text",
+                "placeholderKey": "placeholderApiUrl",
+            },
+            {
+                "key": "api_key",
+                "labelKey": "fieldApiKey",
+                "type": "password",
+                "placeholderKey": "placeholderApiKey",
+            },
+        ],
+    },
+)
+
+
+def create_plugin() -> EncrePlugin:
+    """Instantiate and return the Photon connector plugin.
+
+    The plugin loader calls this factory to obtain a configured
+    ``EncrePlugin`` instance. Wrapping the class in a factory isolates the
+    constructor from import-time side effects and gives the loader one stable
+    entry point regardless of how the internal class is structured.
+
+    Returns:
+        A configured ``_PhotonConnectorPlugin`` instance ready for registration
+        with the Encre Agent plugin system.
+    """
+    return _PhotonConnectorPlugin()
+
+
+class _PhotonConnectorPlugin(EncrePlugin):
+    """Encre plugin that provides the Photon gateway connector.
+
+    Implementation counterpart to ``create_plugin``. Inherits from
+    ``EncrePlugin`` and supplies:
+
+    * A ``manifest`` (class-level ``PluginManifest``) describing the plugin's
+      identity, capabilities, dependency graph, and safety classification --
+      including the ``provides_gateways`` declaration and the
+      ``gateways:register`` permission the gateway-adapter surface gates on.
+    * An ``on_activate`` hook that registers ``PHOTON_ADAPTER_SPEC`` so the
+      gateway runner bridges it into the platform registry.
+    """
+
+    manifest = PluginManifest(
+        name="ea-connector-photon",
+        display_name="Photon",
+        icon="apple",
+        version="0.5.1",
+        description="EA (Encre Agent) system-default connector: Photon.",
+        author="Dunimd Team <dunimd@outlook.com>",
+        license="Apache-2.0",
+        homepage="https://github.com/mf2023/Encre",
+        source=PluginSource.BUNDLED,
+        tier="system-default",
+        dependencies=[],
+        engines={"encre": ">=0.5"},
+        tags=["system-default", "comms", "connector"],
+        provides_gateways=["photon"],
+        activation_events=[],
+        permissions=["gateways:register"],
+    )
+
+    def on_activate(self, context) -> None:
+        """Register the adapter spec through the gateway-adapter surface.
+
+        The gateway runner's ``sync_plugin_adapters`` reads the host
+        accumulator this populates and promotes the spec into the platform
+        registry as a first-class ``PlatformEntry`` (``source="plugin"``).
+
+        Args:
+            context: The ``PluginContext`` handed over by the plugin registry.
+        """
+        context.gateway_adapters.register(PHOTON_ADAPTER_SPEC)
