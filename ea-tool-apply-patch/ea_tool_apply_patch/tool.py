@@ -53,10 +53,12 @@ file's line-ending style.
 import json
 import os
 import re
-import tempfile
 from dataclasses import dataclass, field
 from typing import Any
 
+from encre.pluginapi.fs import atomic_write as _sdk_atomic_write
+from encre.pluginapi.fs import makedirs, remove, rename
+from encre.pluginapi.fs import read_bytes as _sdk_read_bytes
 from encre.pluginapi.tools import build_tool
 
 # ---------------------------------------------------------------------------
@@ -84,26 +86,7 @@ def _atomic_write(path: str, content: str) -> None:
             missing, so callers do not need to pre-create them).
         content: UTF-8 encoded file body.
     """
-    dirname = os.path.dirname(path) or "."
-    os.makedirs(dirname, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=dirname, suffix=".tmp")
-    try:
-        os.write(fd, content.encode("utf-8"))
-        os.fsync(fd)
-        os.close(fd)
-        os.replace(tmp, path)
-    except BaseException:
-        # Clean up the temp file on any failure path (including
-        # ``KeyboardInterrupt``), otherwise we'd leak ``*.tmp`` files.
-        # ``os.close`` may already have run if the failure came from
-        # ``os.replace`` -- but close-on-close is a no-op, so calling
-        # it unconditionally is safe.
-        os.close(fd)
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    _sdk_atomic_write(path, content.encode("utf-8"))
 
 
 # ---------------------------------------------------------------------------
@@ -666,8 +649,7 @@ async def _apply_patch_execute(**kwargs: Any) -> str:
                 # ``newline=""`` keeps CRLF / CR endings intact so the
                 # trailing-newline and line-ending detection below sees
                 # the source's actual bytes, not a normalised view.
-                with open(src_path, encoding="utf-8", newline="") as fh:
-                    original = fh.read()
+                original = _sdk_read_bytes(src_path).decode("utf-8")
                 if "\x00" in original:
                     raise ValueError(
                         f"'{fd.old_path}' is a binary file; apply_patch only supports text files"
@@ -710,17 +692,19 @@ async def _apply_patch_execute(**kwargs: Any) -> str:
             try:
                 action = pe["action"]
                 if action == "delete":
-                    os.remove(pe["abs_path"])
+                    if not remove(pe["abs_path"]):
+                        raise FileNotFoundError(pe["abs_path"])
                 elif action == "rename":
-                    os.makedirs(os.path.dirname(pe["dst_path"]) or ".", exist_ok=True)
-                    os.replace(pe["src_path"], pe["dst_path"])
+                    makedirs(os.path.dirname(pe["dst_path"]) or ".")
+                    rename(pe["src_path"], pe["dst_path"])
                 elif action == "write":
                     _atomic_write(pe["dst_path"], pe["new_text"])
                 elif action == "rename+write":
-                    os.makedirs(os.path.dirname(pe["dst_path"]) or ".", exist_ok=True)
+                    makedirs(os.path.dirname(pe["dst_path"]) or ".")
                     _atomic_write(pe["dst_path"], pe["new_text"])
                     if os.path.abspath(pe["src_path"]) != os.path.abspath(pe["dst_path"]):
-                        os.remove(pe["src_path"])
+                        if not remove(pe["src_path"]):
+                            raise FileNotFoundError(pe["src_path"])
             except Exception as exc:
                 any_failure = True
                 rep["status"] = "error"

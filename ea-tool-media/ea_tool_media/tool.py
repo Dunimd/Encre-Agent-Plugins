@@ -45,17 +45,19 @@ import shutil
 from typing import Any
 
 from encre.pluginapi.encoding import decode_bytes
+from encre.pluginapi.fs import atomic_write, list_dir, makedirs, remove
 from encre.pluginapi.tools import build_tool
+from encre.pluginapi.web import request_sync
 
 
 def _fetch_static_ffbin(name: str) -> str:
-    """Self-heal: fetch a static ffmpeg/ffprobe binary via urllib.
+    """Self-heal: fetch a static ffmpeg/ffprobe binary via the HTTP seam.
 
     Used when the ``static-ffmpeg`` package's own download fails (e.g.
-    its requests certifi chain is rejected by a local proxy). urllib
-    uses the OS trust store, which survives most interception.
-    Binaries are cached under ``~/.cache/encre/ffmpeg_bins`` and
-    reused on later calls.
+    its requests certifi chain is rejected by a local proxy). The
+    ``pluginapi.web`` HTTP seam uses the OS trust store, which survives most
+    interception. Binaries are cached under ``~/.cache/encre/ffmpeg_bins``
+    and reused on later calls.
 
     The download is written to a ``.part`` file and renamed to the
     final path only after a complete transfer so a partial download
@@ -66,7 +68,6 @@ def _fetch_static_ffbin(name: str) -> str:
     """
     import platform
     import sys
-    import urllib.request
     import zipfile
 
     machine = platform.machine().lower()
@@ -83,25 +84,31 @@ def _fetch_static_ffbin(name: str) -> str:
     cache = os.path.join(os.path.expanduser("~"), ".cache", "encre", "ffmpeg_bins", key)
     target = os.path.join(cache, name + suffix)
     if not os.path.isfile(target):
-        os.makedirs(cache, exist_ok=True)
+        makedirs(cache)
         url = f"https://github.com/zackees/ffmpeg_bins/raw/main/v8.0/{key}.zip"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        resp = request_sync(
+            "GET",
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=180,
+            max_bytes=200_000_000,
+        )
+        if resp.status != 200:
+            raise RuntimeError(f"ffmpeg bundle download returned HTTP {resp.status}")
+        zip_bytes = resp.body
         zip_path = os.path.join(cache, key + ".zip")
-        part_path = zip_path + ".part"
-        with urllib.request.urlopen(req, timeout=180) as resp, open(part_path, "wb") as fh:
-            shutil.copyfileobj(resp, fh)
-        os.replace(part_path, zip_path)
+        atomic_write(zip_path, zip_bytes)
         try:
             with zipfile.ZipFile(zip_path) as zf:
                 members = {os.path.basename(m): m for m in zf.namelist() if not m.endswith("/")}
                 for want in ("ffmpeg" + suffix, "ffprobe" + suffix):
                     if want not in members:
                         raise RuntimeError(f"ffmpeg bundle missing {want}")
-                    with zf.open(members[want]) as src, open(os.path.join(cache, want), "wb") as dst:
-                        shutil.copyfileobj(src, dst)
+                    with zf.open(members[want]) as src:
+                        atomic_write(os.path.join(cache, want), src.read())
         finally:
             with contextlib.suppress(OSError):
-                os.remove(zip_path)
+                remove(zip_path)
     if os.name != "nt":
         os.chmod(target, 0o755)
     return target
@@ -293,6 +300,22 @@ def _parse_ffprobe_output(text: str) -> dict[str, Any]:
     return info
 
 
+def _parse_fps(rate: Any) -> float:
+    """Compute fps from an ffprobe ``num/den`` string without ``eval``."""
+    text = str(rate).strip()
+    if "/" not in text:
+        try:
+            return float(text)
+        except ValueError:
+            return 0.0
+    try:
+        num, _, den = text.partition("/")
+        denominator = float(den)
+        return float(num) / denominator if denominator else 0.0
+    except ValueError:
+        return 0
+
+
 async def _media_info(file_path: str) -> str:
     """Report metadata about an audio or video file.
 
@@ -369,7 +392,7 @@ async def _media_info(file_path: str) -> str:
             "codec": v.get("codec_name", ""),
             "width": v.get("width", 0),
             "height": v.get("height", 0),
-            "fps": eval(v.get("r_frame_rate", "0/1")) if "/" in v.get("r_frame_rate", "") else 0,
+            "fps": _parse_fps(v.get("r_frame_rate", "0/1")),
             "bitrate_kbps": v.get("bit_rate", ""),
         }
 
@@ -469,7 +492,7 @@ async def _media_extract_frames(file_path: str, output_dir: str, fps: int) -> st
         output_dir = os.path.dirname(file_path) or "."
     if not os.path.isfile(file_path):
         return f"Error: File not found: {file_path}"
-    os.makedirs(output_dir, exist_ok=True)
+    makedirs(output_dir)
     base = os.path.splitext(os.path.basename(file_path))[0]
     pattern = os.path.join(output_dir, f"{base}_frame_%04d.png")
     args = ["ffmpeg", "-i", file_path, "-vf", f"fps={fps}", pattern, "-y"]
@@ -477,7 +500,7 @@ async def _media_extract_frames(file_path: str, output_dir: str, fps: int) -> st
     if "error" in result.lower():
         return result
 
-    frame_count = len([f for f in os.listdir(output_dir) if f.startswith(base + "_frame_")])
+    frame_count = len([f for f in list_dir(output_dir) if f.startswith(base + "_frame_")])
     return f"Extracted {frame_count} frames ({fps} fps) to {output_dir}/"
 
 

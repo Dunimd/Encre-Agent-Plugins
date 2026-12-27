@@ -49,13 +49,14 @@ Two operations are supported:
 import asyncio
 import contextlib
 import os
-import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
 from encre.pluginapi.encoding import decode_bytes
+from encre.pluginapi.fs import atomic_write, makedirs, remove_tree, temp_dir, write_text
+from encre.pluginapi.process import PIPE, TimeoutExpired, create_subprocess_exec
 from encre.pluginapi.tools import build_tool
+from encre.pluginapi.web import request_sync
 
 
 async def _diagram_execute(**kwargs: Any) -> str:
@@ -114,9 +115,7 @@ async def _diagram_execute(**kwargs: Any) -> str:
         if not source or not output_path:
             return "Missing required fields: source, output_path"
         try:
-            p = Path(output_path)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(source, encoding="utf-8")
+            write_text(Path(output_path), source)
             return f"Diagram source saved to {output_path}"
         except Exception as e:
             return f"Failed to save diagram source: {e}"
@@ -145,7 +144,6 @@ def _mermaid_ink_render(source: str, theme: str, output_path: str) -> None:
     """
     import base64
     import json
-    import urllib.request
 
     # Encode the Mermaid source as a state object, then base64-encode
     # it for URL-safe transport. The state format is the canonical
@@ -158,15 +156,18 @@ def _mermaid_ink_render(source: str, theme: str, output_path: str) -> None:
     kind = "svg" if output_path.lower().endswith(".svg") else "img"
     url = f"https://mermaid.ink/{kind}/{payload}"
 
-    req = urllib.request.Request(
+    resp = request_sync(
+        "GET",
         url,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        timeout=30,
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = resp.read()
+    if resp.status != 200:
+        raise RuntimeError(f"mermaid.ink returned HTTP {resp.status}")
+    data = resp.body
     if not data:
         raise RuntimeError("mermaid.ink returned an empty response")
-    Path(output_path).write_bytes(data)
+    atomic_write(output_path, data)
 
 
 async def _handle_mermaid(source: str, output_path: str, theme: str, width: int) -> str:
@@ -197,12 +198,12 @@ async def _handle_mermaid(source: str, output_path: str, theme: str, width: int)
     try:
         # Use a temporary directory for the intermediate .mmd file so
         # we never leave partial files in the user's workspace.
-        tmp_dir_obj = tempfile.TemporaryDirectory(prefix="encre_mermaid_")
-        mmd_path = os.path.join(tmp_dir_obj.name, "diagram.mmd")
-        Path(mmd_path).write_text(source, encoding="utf-8")
+        tmp_dir_obj = temp_dir(prefix="encre_mermaid_")
+        mmd_path = os.path.join(tmp_dir_obj, "diagram.mmd")
+        write_text(mmd_path, source)
 
         # Ensure the output directory exists before writing the image.
-        Path(diagram_path).parent.mkdir(parents=True, exist_ok=True)
+        makedirs(Path(diagram_path).parent)
 
         # Build the mmdc command line, appending optional flags.
         cmd = ["mmdc", "-i", mmd_path, "-o", diagram_path]
@@ -211,10 +212,10 @@ async def _handle_mermaid(source: str, output_path: str, theme: str, width: int)
         if width > 0:
             cmd.extend(["-w", str(width)])
 
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stdout=PIPE,
+            stderr=PIPE,
         )
         _stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
 
@@ -223,7 +224,7 @@ async def _handle_mermaid(source: str, output_path: str, theme: str, width: int)
         mmdc_err = decode_bytes(stderr)[:300]
     except FileNotFoundError:
         mmdc_err = "mmdc CLI not installed"
-    except subprocess.TimeoutExpired:
+    except TimeoutExpired:
         return "Mermaid rendering timed out (60s). Source was saved."
     except Exception as e:
         mmdc_err = str(e)[:300]
@@ -232,7 +233,7 @@ async def _handle_mermaid(source: str, output_path: str, theme: str, width: int)
         # whether the rendering succeeded or failed.
         if tmp_dir_obj is not None:
             with contextlib.suppress(Exception):
-                tmp_dir_obj.cleanup()
+                remove_tree(tmp_dir_obj, ignore_errors=True)
 
     # Fallback 1: public mermaid.ink renderer (no local CLI required).
     # Runs in a thread executor to avoid blocking the event loop during
@@ -249,8 +250,7 @@ async def _handle_mermaid(source: str, output_path: str, theme: str, width: int)
     # otherwise derive the .mmd path from the image path.
     src_path = output_path if output_path.lower().endswith(".mmd") else os.path.splitext(diagram_path)[0] + ".mmd"
     try:
-        Path(src_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(src_path).write_text(source, encoding="utf-8")
+        write_text(src_path, source)
     except OSError:
         pass
     return (
@@ -279,18 +279,18 @@ async def _handle_graphviz(source: str, output_path: str, output_format: str) ->
         if not output_path:
             output_path = os.path.join(os.getcwd(), "diagram.png")
 
-        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        makedirs(Path(output_path).parent)
 
         # The dot CLI reads the graph definition from stdin and writes
         # the rendered output to the file specified by -o.
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             "dot",
             "-T" + output_format,
             "-o",
             output_path,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stdin=PIPE,
+            stdout=PIPE,
+            stderr=PIPE,
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(input=source.encode("utf-8")), timeout=30)
 
@@ -299,7 +299,7 @@ async def _handle_graphviz(source: str, output_path: str, output_format: str) ->
         return f"Graphviz rendering failed: {decode_bytes(stderr)[:1000]}"
     except FileNotFoundError:
         return "Graphviz (dot) not found. Install graphviz (apt install graphviz or brew install graphviz)."
-    except subprocess.TimeoutExpired:
+    except TimeoutExpired:
         return "Graphviz rendering timed out."
     except Exception as e:
         return f"Failed to render Graphviz diagram: {e}"
@@ -322,24 +322,25 @@ async def _handle_plantuml(source: str, output_path: str) -> str:
     Returns:
         A human-readable status message indicating success or failure.
     """
-    tmp_file = os.path.join(tempfile.gettempdir(), "encre_plantuml.puml")
+    tmp_dir_path = temp_dir(prefix="encre_plantuml_")
+    tmp_file = os.path.join(tmp_dir_path, "encre_plantuml.puml")
     try:
         if not output_path:
             output_path = os.path.join(os.getcwd(), "diagram.png")
-        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        makedirs(Path(output_path).parent)
 
         # Write the source to a temporary file; the plantuml CLI
         # expects a file argument rather than stdin.
-        Path(tmp_file).write_text(source, encoding="utf-8")
+        write_text(tmp_file, source)
 
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             "plantuml",
             "-tpng",
             tmp_file,
             "-o",
             str(Path(output_path).parent),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stdout=PIPE,
+            stderr=PIPE,
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
 
@@ -348,14 +349,14 @@ async def _handle_plantuml(source: str, output_path: str) -> str:
         return f"PlantUML rendering failed: {decode_bytes(stderr)[:1000]}"
     except FileNotFoundError:
         return "PlantUML not found. Install from https://plantuml.com or use 'save_source' action."
-    except subprocess.TimeoutExpired:
+    except TimeoutExpired:
         return "PlantUML rendering timed out."
     except Exception as e:
         return f"Failed to render PlantUML diagram: {e}"
     finally:
         # Always clean up the temporary .puml file, even on failure.
         with contextlib.suppress(Exception):
-            Path(tmp_file).unlink(missing_ok=True)
+            remove_tree(tmp_dir_path, ignore_errors=True)
 
 
 diagram_tool = build_tool(

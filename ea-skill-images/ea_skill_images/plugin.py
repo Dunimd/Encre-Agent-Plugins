@@ -24,17 +24,18 @@
 """EA images skill plugin.
 
 This plugin registers the ``images`` skill with the Encre Agent plugin system.
-The skill reads, inspects and transforms image files — extracting metadata,
-resizing and converting formats — so the agent can prepare images for use
-elsewhere without a dedicated graphics pipeline.
+The skill works with the ``image``, ``file_read`` and ``terminal`` tools to
+inspect image metadata, OCR printed text, convert formats and read images
+visually, so the agent can handle image files without a dedicated graphics
+pipeline.
 """
 
 from __future__ import annotations
 
-from encre.pluginapi import EncrePlugin, PluginManifest, PluginSource
+from encre.pluginapi import SkillPlugin
 
 
-def create_plugin() -> EncrePlugin:
+def create_plugin() -> SkillPlugin:
     """Build and return the plugin instance.
 
     This is the entry point the plugin loader calls to instantiate the skill.
@@ -47,30 +48,10 @@ def create_plugin() -> EncrePlugin:
     return _SkillPlugin()
 
 
-class _SkillPlugin(EncrePlugin):
-    """Plugin descriptor for the images skill.
+class _SkillPlugin(SkillPlugin):
+    """SkillPlugin registration for ea-skill-images."""
 
-    The manifest declares the plugin identity (name, display name, version)
-    plus the metadata the loader uses for dependency resolution, capability
-    matching and skill discovery. The manifest is intentionally declarative:
-    no logic is attached here so the descriptor stays trivially inspectable.
-    """
-
-    manifest = PluginManifest(
-        name="ea-skill-images",
-        display_name="Images",
-        icon="gallery-vertical",
-        version="0.5.1",
-        description="EA (Encre Agent) system-default skill: images.",
-        author="Dunimd Team <dunimd@outlook.com>",
-        license="Apache-2.0",
-        homepage="https://github.com/mf2023/Encre",
-        source=PluginSource.BUNDLED,
-        tier="system-default",
-        dependencies=[],
-        engines={"encre": ">=0.5"},
-        tags=["system-default", "skill", "media"],
-        provides_skills=["images"],
-        activation_events=[],
-        permissions=[],
-    )
+    name = 'ea-skill-images'
+    display_name = 'Images'
+    icon = 'gallery-vertical'
+    category = 'media'

@@ -39,9 +39,9 @@ engine:
 * **Heuristic fallback** — a pure-Python Unicode-script scan that gives a
   plausible language code even when every network endpoint is down.
 
-All network calls run through ``urllib`` inside a synchronous helper
-which is dispatched to a thread via ``asyncio.to_thread``-style
-``run_in_executor`` so the harness event loop stays responsive while we
+All network calls run through the ``encre.pluginapi.web`` HTTP seam inside a
+synchronous helper which is dispatched to a thread via ``run_in_executor``
+so the harness event loop stays responsive while we
 wait for slow upstream APIs. Failures inside a provider are captured and
 the next provider in the fallback chain is tried; if every provider
 fails the tool returns a human-readable summary of the errors instead of
@@ -55,11 +55,12 @@ import asyncio
 import json
 import os
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
+from encre.pluginapi.fs import read_text, write_text
 from encre.pluginapi.tools import build_tool
+from encre.pluginapi.web import request_sync, use_egress_policy
 
 # Endpoint constants. Kept at module scope so they can be monkeypatched
 # in tests without touching the call sites.
@@ -193,12 +194,15 @@ def _google_detect(text: str) -> str:
     params = urllib.parse.urlencode({
         "client": "gtx", "sl": "auto", "tl": "en", "dt": "t", "q": text[:200],
     })
-    req = urllib.request.Request(
+    resp = request_sync(
+        "GET",
         f"{_GOOGLE_DETECT_URL}?{params}",
         headers={"User-Agent": "Mozilla/5.0"},
+        timeout=15,
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    if resp.status != 200:
+        raise RuntimeError(f"HTTP {resp.status}")
+    data = json.loads(resp.body.decode("utf-8"))
     detected = data[2]
     if not detected:
         raise RuntimeError("empty detection result")
@@ -252,11 +256,15 @@ def _mymemory_translate(text: str, src: str, tgt: str) -> str:
             "q": chunk,
             "langpair": f"{_mymemory_code(src)}|{_mymemory_code(tgt)}",
         })
-        req = urllib.request.Request(
-            f"{_MYMEMORY_URL}?{params}", headers={"User-Agent": "Mozilla/5.0"},
+        resp = request_sync(
+            "GET",
+            f"{_MYMEMORY_URL}?{params}",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=15,
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        if resp.status != 200:
+            raise RuntimeError(f"HTTP {resp.status}")
+        data = json.loads(resp.body.decode("utf-8"))
         if data.get("responseStatus") not in (200, "200"):
             raise RuntimeError(f"MyMemory error: {data.get('responseDetails')}")
         translated = data.get("responseData", {}).get("translatedText", "")
@@ -281,12 +289,17 @@ def _libre_detect(text: str, engine_url: str) -> str:
     """
     api_url = (engine_url or "http://localhost:5000").rstrip("/")
     payload = json.dumps({"q": text}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{api_url}/detect", data=payload,
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        result = json.loads(resp.read().decode("utf-8"))
+    with use_egress_policy({"localhost": "allow"}, "allow", allow_loopback=True):
+        resp = request_sync(
+            "POST",
+            f"{api_url}/detect",
+            content=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=15,
+        )
+    if resp.status != 200:
+        raise RuntimeError(f"HTTP {resp.status}")
+    result = json.loads(resp.body.decode("utf-8"))
     items = result if isinstance(result, list) else [result]
     return str(items[0].get("language", "")) if items else ""
 
@@ -311,12 +324,17 @@ def _libre_translate(text: str, src: str, tgt: str, engine_url: str, preserve_fo
         "q": text, "source": src, "target": tgt,
         "format": "html" if preserve_format else "text",
     }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{api_url}/translate", data=payload,
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        result = json.loads(resp.read().decode("utf-8"))
+    with use_egress_policy({"localhost": "allow"}, "allow", allow_loopback=True):
+        resp = request_sync(
+            "POST",
+            f"{api_url}/translate",
+            content=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=15,
+        )
+    if resp.status != 200:
+        raise RuntimeError(f"HTTP {resp.status}")
+    result = json.loads(resp.body.decode("utf-8"))
     translated = result.get("translatedText", "")
     if not translated:
         raise RuntimeError("LibreTranslate returned no text")
@@ -400,7 +418,7 @@ async def _translation_execute(**kwargs: Any) -> str:
         if file_path:
             if not os.path.exists(file_path):
                 return f"File not found: {file_path}"
-            text = Path(file_path).read_text(encoding="utf-8")
+            text = read_text(file_path)
 
         def _translate() -> str:
             """Run the synchronous translation pipeline for one request.
@@ -486,7 +504,7 @@ async def _translation_execute(**kwargs: Any) -> str:
                 translated = json.loads(result).get("translated_text", "")
                 if translated:
                     out_path = str(Path(file_path).with_stem(Path(file_path).stem + f"_{target_lang}"))
-                    Path(out_path).write_text(translated, encoding="utf-8")
+                    write_text(out_path, translated)
                     return f"Translation saved to {out_path}\n\n{result}"
             except (json.JSONDecodeError, OSError):
                 pass
@@ -524,9 +542,11 @@ async def _translation_execute(**kwargs: Any) -> str:
                         langs = GoogleTranslator().get_supported_languages(as_dict=True)
                         return json.dumps(langs, ensure_ascii=False, indent=2)
                     api_url = (engine_url or "http://localhost:5000").rstrip("/")
-                    req = urllib.request.Request(f"{api_url}/languages")
-                    with urllib.request.urlopen(req, timeout=15) as resp:
-                        result = json.loads(resp.read().decode("utf-8"))
+                    with use_egress_policy({"localhost": "allow"}, "allow", allow_loopback=True):
+                        resp = request_sync("GET", f"{api_url}/languages", timeout=15)
+                    if resp.status != 200:
+                        raise RuntimeError(f"HTTP {resp.status}")
+                    result = json.loads(resp.body.decode("utf-8"))
                     return json.dumps(result, ensure_ascii=False, indent=2)
                 except Exception as e:
                     errors.append(f"{provider}: {e}")

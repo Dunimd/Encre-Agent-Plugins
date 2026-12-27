@@ -24,17 +24,18 @@
 """EA gsap-utils skill plugin.
 
 This plugin registers the ``gsap-utils`` skill with the Encre Agent plugin
-system. The skill provides GSAP utility helpers — easing, interpolation and
-timing shorthands — so the agent can reuse a consistent set of animation
-building blocks instead of re-deriving them per component.
+system. The skill documents ``gsap.utils`` — clamp, mapRange, normalize,
+interpolate, random, snap, shuffle, distribute, selector, toArray, pipe, wrap
+and unit parsing — so the agent can reuse a consistent set of animation
+helpers instead of re-deriving them per component.
 """
 
 from __future__ import annotations
 
-from encre.pluginapi import EncrePlugin, PluginManifest, PluginSource
+from encre.pluginapi import SkillPlugin
 
 
-def create_plugin() -> EncrePlugin:
+def create_plugin() -> SkillPlugin:
     """Build and return the plugin instance.
 
     This is the entry point the plugin loader calls to instantiate the skill.
@@ -47,30 +48,9 @@ def create_plugin() -> EncrePlugin:
     return _SkillPlugin()
 
 
-class _SkillPlugin(EncrePlugin):
-    """Plugin descriptor for the gsap-utils skill.
+class _SkillPlugin(SkillPlugin):
+    """SkillPlugin registration for ea-skill-gsap-utils."""
 
-    The manifest declares the plugin identity (name, display name, version)
-    plus the metadata the loader uses for dependency resolution, capability
-    matching and skill discovery. The manifest is intentionally declarative:
-    no logic is attached here so the descriptor stays trivially inspectable.
-    """
-
-    manifest = PluginManifest(
-        name="ea-skill-gsap-utils",
-        display_name="Gsap Utils",
-        icon="assets/icon.svg",
-        version="0.5.1",
-        description="EA (Encre Agent) system-default skill: gsap-utils.",
-        author="Dunimd Team <dunimd@outlook.com>",
-        license="Apache-2.0",
-        homepage="https://github.com/mf2023/Encre",
-        source=PluginSource.BUNDLED,
-        tier="system-default",
-        dependencies=[],
-        engines={"encre": ">=0.5"},
-        tags=["system-default", "skill", "web"],
-        provides_skills=["gsap-utils"],
-        activation_events=[],
-        permissions=[],
-    )
+    name = 'ea-skill-gsap-utils'
+    display_name = 'Gsap Utils'
+    category = 'web'

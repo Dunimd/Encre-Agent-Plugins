@@ -58,10 +58,10 @@ change statistics -- no Python code implements a line-alignment algorithm.
 import json
 import os
 from html import escape as _html_escape
-from pathlib import Path
 from typing import Any
 
 from encre.pluginapi import native_glob as _native
+from encre.pluginapi.fs import iter_bytes, read_text
 from encre.pluginapi.tools import build_tool
 
 
@@ -133,8 +133,8 @@ async def _diff_execute(**kwargs: Any) -> str:
             return f"File not found: {file2}"
 
         try:
-            content1 = Path(file1).read_text(encoding="utf-8")
-            content2 = Path(file2).read_text(encoding="utf-8")
+            content1 = read_text(file1)
+            content2 = read_text(file2)
         except UnicodeDecodeError:
             # Binary files cannot be diffed line-by-line; fall back to
             # SHA-256 hash comparison.
@@ -174,8 +174,8 @@ async def _diff_execute(**kwargs: Any) -> str:
         # inputs.
         try:
             if file1 and file2:
-                t1 = Path(file1).read_text(encoding="utf-8")
-                t2 = Path(file2).read_text(encoding="utf-8")
+                t1 = read_text(file1)
+                t2 = read_text(file2)
             else:
                 t1, t2 = text1, text2
         except OSError as e:
@@ -439,27 +439,15 @@ def _binary_diff(file1: str, file2: str) -> str:
     try:
         import hashlib
         h1 = hashlib.sha256()
-        h2 = hashlib.sha256()
         size1 = 0
+        for chunk in iter_bytes(file1, chunk_size=65536):
+            h1.update(chunk)
+            size1 += len(chunk)
+        h2 = hashlib.sha256()
         size2 = 0
-
-        # Stream each file in 64 KB chunks to keep memory usage flat
-        # regardless of file size.
-        with open(file1, "rb") as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                h1.update(chunk)
-                size1 += len(chunk)
-
-        with open(file2, "rb") as f:
-            while True:
-                chunk = f.read(65536)
-                if not chunk:
-                    break
-                h2.update(chunk)
-                size2 += len(chunk)
+        for chunk in iter_bytes(file2, chunk_size=65536):
+            h2.update(chunk)
+            size2 += len(chunk)
 
         return json.dumps({
             "file1": os.path.basename(file1),

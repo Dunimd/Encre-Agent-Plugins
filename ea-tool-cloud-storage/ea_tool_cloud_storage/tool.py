@@ -54,6 +54,7 @@ import json
 import os
 from typing import Any
 
+from encre.pluginapi.fs import atomic_write, makedirs, read_bytes
 from encre.pluginapi.tools import build_tool
 
 
@@ -181,7 +182,7 @@ async def _s3_action(action: str, bucket: str, key: str, local_path: str, prefix
             if not key:
                 return "Error: 'key' is required for download."
             dest = local_path or os.path.basename(key)
-            os.makedirs(os.path.dirname(os.path.abspath(dest)) or ".", exist_ok=True)
+            makedirs(os.path.dirname(os.path.abspath(dest)) or ".")
             s3.download_file(bucket, key, dest)
             return f"File downloaded: s3://{bucket}/{key} -> {os.path.abspath(dest)}"
 
@@ -295,7 +296,7 @@ async def _gcs_action(action: str, bucket: str, key: str, local_path: str, prefi
             if not key:
                 return "Error: 'key' is required for download."
             dest = local_path or os.path.basename(key)
-            os.makedirs(os.path.dirname(os.path.abspath(dest)) or ".", exist_ok=True)
+            makedirs(os.path.dirname(os.path.abspath(dest)) or ".")
             blob = client.bucket(bucket).blob(key)
             blob.download_to_filename(dest)
             return f"File downloaded: gs://{bucket}/{key} -> {os.path.abspath(dest)}"
@@ -397,10 +398,9 @@ async def _azure_action(action: str, container: str, blob_name: str, local_path:
             if not os.path.isfile(local_path):
                 return f"Error: Local file not found: {local_path}"
             blob_client = blob_service.get_blob_client(blob_name or os.path.basename(local_path))
-            with open(local_path, "rb") as f:
-                # overwrite=True replaces an existing blob of the same
-                # name rather than raising a 409, matching S3 semantics.
-                blob_client.upload_blob(f, overwrite=True)
+            # overwrite=True replaces an existing blob of the same
+            # name rather than raising a 409, matching S3 semantics.
+            blob_client.upload_blob(read_bytes(local_path), overwrite=True)
             dest_key = blob_name or os.path.basename(local_path)
             return f"File uploaded to azure://{container}/{dest_key}"
 
@@ -408,13 +408,12 @@ async def _azure_action(action: str, container: str, blob_name: str, local_path:
             if not blob_name:
                 return "Error: 'key' is required for download."
             dest = local_path or os.path.basename(blob_name)
-            os.makedirs(os.path.dirname(os.path.abspath(dest)) or ".", exist_ok=True)
+            makedirs(os.path.dirname(os.path.abspath(dest)) or ".")
             blob_client = blob_service.get_blob_client(blob_name)
-            with open(dest, "wb") as f:
-                # readall() loads the entire blob into memory; adequate
-                # for typical tool payloads but callers dealing with very
-                # large objects should switch to streaming chunks.
-                f.write(blob_client.download_blob().readall())
+            # readall() loads the entire blob into memory; adequate
+            # for typical tool payloads but callers dealing with very
+            # large objects should switch to streaming chunks.
+            atomic_write(dest, blob_client.download_blob().readall())
             return f"File downloaded: azure://{container}/{blob_name} -> {os.path.abspath(dest)}"
 
         elif action == "delete":

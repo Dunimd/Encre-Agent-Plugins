@@ -76,7 +76,6 @@ terminal commands) AND a library imported by `adapter.py`:
         --auth-url                       Print the OAuth URL for the user
         --auth-code CODE                 Exchange auth code for token
         --revoke                         Revoke and delete stored token
-        --install-deps                   Install Python dependencies
         --email EMAIL                    Scope CLI ops to a specific user
                                          (defaults to the single-user
                                          path when omitted)
@@ -110,17 +109,20 @@ import json
 import logging
 import os
 import re
-import secrets
 import stat
-import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
+from urllib.parse import parse_qs, quote, urlparse
 
-import googleapiclient  # noqa: F401
-import google_auth_oauthlib  # noqa: F401
+from encre.pluginapi.fs import ensure_private_dir, read_text, remove, write_text
+from encre.pluginapi.system import encrypt, get_data_dir, read_json
+
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import Flow
+from googleapiclient.discovery import build as build_service
 
 # Logger name is pinned to the in-tree module path so operator-side log filters
 # and grep aliases keep matching. `__name__` resolves to a namespaced plugin
@@ -128,52 +130,6 @@ from google.oauth2.credentials import Credentials
 # silently break every downstream log monitor that greps for
 # `encre.gateway.platforms.google_chat`.
 logger = logging.getLogger("encre.gateway.platforms.google_chat_user_oauth")
-
-# Resolve the data dir through the project helper so tokens follow the
-# user's active profile. The try/except keeps this module importable in
-# stripped-down environments (CI image, bare plugin test) where the full
-# `encre.config` package is not present.
-try:
-    from encre.pluginapi.system import get_data_dir
-except (ModuleNotFoundError, ImportError):
-    # Fallback that mirrors the same shim used by the google-workspace
-    # skill's `_data_dir` helper.
-    def get_data_dir() -> Path:
-        """Return the effective Encre data dir for this process.
-
-        Called lazily (never at import time) so that profile switches or
-        test-side environment overrides take effect immediately.
-
-        Returns:
-            ``$ENCRE_HOME`` when set and non-empty, otherwise
-            ``~/.dunimd/encre``.
-        """
-        val = os.environ.get("ENCRE_HOME", "").strip()
-        return Path(val) if val else Path.home() / ".dunimd" / "encre"
-
-    def _get_data_dir() -> str:
-        """Render the effective data dir as a human-readable display path.
-
-        Used only in CLI ``print`` output so the user can locate their
-        token files without knowing the absolute mount point.
-
-        Returns:
-            The path with the home prefix collapsed to ``~/`` when it
-            lives under the OS home directory, else the absolute path.
-        """
-        home = get_data_dir()
-        try:
-            return "~/" + str(home.relative_to(Path.home()))
-        except ValueError:
-            return str(home)
-
-
-# Token/pending-file writes go through `_write_private_json`, which
-# performs its own fsync + owner-only mode + atomic rename. Replace that
-# with a no-op when the real atomic-rename helper is not importable; the
-# surrounding try/finally in `_write_private_json` still cleans the temp
-# file up, so a stub here cannot leave partial state behind.
-atomic_replace = lambda *a, **kw: 0
 
 
 def _data_dir() -> Path:
@@ -306,13 +262,6 @@ SCOPES: List[str] = [
     "https://www.googleapis.com/auth/chat.messages.create",
 ]
 
-# Pip packages required for the OAuth flow.
-_REQUIRED_PACKAGES = [
-    "google-api-python-client",
-    "google-auth-oauthlib",
-    "google-auth-httplib2",
-]
-
 # Out-of-band redirect: Google deprecated the ``urn:ietf:wg:oauth:2.0:oob``
 # flow, so we use a localhost redirect that is expected to FAIL. The user
 # copies the auth code from the failed browser URL bar back into chat.
@@ -341,8 +290,6 @@ def load_user_credentials(email: Optional[str] = None) -> Optional[Any]:
     token_path = _token_path(email)
     if not token_path.exists():
         return None
-
-    from encre.pluginapi.system import read_json
 
     token_info = read_json(token_path, default=None)
     if token_info is None:
@@ -396,8 +343,6 @@ def refresh_or_none(creds: Any, email: Optional[str] = None) -> Optional[Any]:
     if creds.valid:
         return creds
 
-        from google.auth.transport.requests import Request
-
     if creds.expired and creds.refresh_token:
         try:
             creds.refresh(Request())
@@ -420,8 +365,6 @@ def build_user_chat_service(creds: Any) -> Any:
     references the attachmentDataRef. The bot's separate SA-authed
     client (``self._chat_api`` in the adapter) is for everything else.
     """
-    from googleapiclient.discovery import build as build_service
-
     return build_service("chat", "v1", credentials=creds, cache_discovery=False)
 
 
@@ -483,73 +426,12 @@ def _normalize_authorized_user_payload(payload: dict) -> dict:
 
 def _write_private_json(path: Path, data: Any) -> None:
     """Atomically write JSON with 0o600 permissions where supported."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(path.parent)
+    write_text(path, encrypt(json.dumps(data, indent=2, ensure_ascii=False)))
     try:
-        os.chmod(path.parent, 0o700)
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
     except OSError:
         pass
-
-    tmp_path = path.with_suffix(f".tmp.{os.getpid()}.{secrets.token_hex(4)}")
-    try:
-        fd = os.open(
-            str(tmp_path),
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            stat.S_IRUSR | stat.S_IWUSR,
-        )
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            from encre.pluginapi.system import encrypt
-
-            fh.write(encrypt(json.dumps(data, indent=2, ensure_ascii=False)))
-            fh.flush()
-            os.fsync(fh.fileno())
-        atomic_replace(tmp_path, path)
-        try:
-            os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
-        except OSError:
-            pass
-    finally:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
-
-
-def _ensure_deps() -> None:
-    """Check deps available; install if not; exit on failure."""
-    if not install_deps():
-        sys.exit(1)
-
-
-def install_deps() -> bool:
-    """Install (or verify) the Google Chat OAuth pip dependencies.
-
-    Returns:
-        ``True`` when ``googleapiclient`` and ``google_auth_oauthlib``
-        are importable afterwards, ``False`` when the install failed.
-
-    Raises:
-        Nothing -- all failures are reported to stdout and collapsed
-        into the boolean return value so CLI callers can map it to an
-        exit code.
-    """
-    print("Dependencies already installed.")
-    return True
-
-    print("Installing Google Chat OAuth dependencies...")
-    try:
-        from encre.pluginapi.system import _pip_install
-
-        result = _pip_install(["--quiet"] + _REQUIRED_PACKAGES)
-        if result.returncode != 0:
-            raise RuntimeError((result.stderr or "install failed").strip()[:300])
-        print("Dependencies installed.")
-        return True
-    except Exception as exc:
-        print(f"ERROR: Failed to install dependencies: {exc}")
-        print("Or install via the optional extra:")
-        print("  pip install 'encre[google_chat]'")
-        return False
 
 
 def check_auth(email: Optional[str] = None) -> bool:
@@ -579,7 +461,7 @@ def store_client_secret(path: str) -> None:
         sys.exit(1)
 
     try:
-        data = json.loads(src.read_text())
+        data = json.loads(read_text(src))
     except json.JSONDecodeError:
         print("ERROR: File is not valid JSON.")
         sys.exit(1)
@@ -635,8 +517,6 @@ def _load_pending_auth(email: Optional[str] = None) -> dict:
         print("ERROR: No pending OAuth session found. Run --auth-url first.")
         sys.exit(1)
     try:
-        from encre.pluginapi.system import read_json
-
         data = read_json(pending, default=None)
         if data is None:
             raise ValueError("pending session is unreadable")
@@ -656,8 +536,6 @@ def _extract_code_and_state(code_or_url: str) -> Tuple[str, Optional[str]]:
     if not code_or_url.startswith("http"):
         return code_or_url, None
 
-    from urllib.parse import parse_qs, urlparse
-
     parsed = urlparse(code_or_url)
     params = parse_qs(parsed.query)
     if "code" not in params:
@@ -676,11 +554,6 @@ def get_auth_url(email: Optional[str] = None) -> None:
     if not _client_secret_path().exists():
         print("ERROR: No client secret stored. Run --client-secret first.")
         sys.exit(1)
-
-    _ensure_deps()
-    from google_auth_oauthlib.flow import Flow
-
-    from encre.pluginapi.system import read_json
 
     flow = Flow.from_client_config(
         read_json(_client_secret_path(), default={}) or {},
@@ -714,18 +587,12 @@ def exchange_auth_code(code: str, email: Optional[str] = None) -> None:
         print("ERROR: OAuth state mismatch. Run --auth-url again to start a fresh session.")
         sys.exit(1)
 
-    _ensure_deps()
-    from google_auth_oauthlib.flow import Flow
-    from urllib.parse import parse_qs, urlparse
-
     granted_scopes = list(SCOPES)
     if isinstance(raw_callback, str) and raw_callback.startswith("http"):
         params = parse_qs(urlparse(raw_callback).query)
         scope_val = (params.get("scope") or [""])[0].strip()
         if scope_val:
             granted_scopes = scope_val.split()
-
-    from encre.pluginapi.system import read_json
 
     flow = Flow.from_client_config(
         read_json(_client_secret_path(), default={}) or {},
@@ -755,7 +622,7 @@ def exchange_auth_code(code: str, email: Optional[str] = None) -> None:
 
     token_path = _token_path(email)
     _write_private_json(token_path, token_payload)
-    _pending_auth_path(email).unlink(missing_ok=True)
+    remove(_pending_auth_path(email))
 
     print(f"OK: Authenticated. Token saved to {token_path}")
     print(f"Profile path: {token_path}")
@@ -771,20 +638,15 @@ def revoke(email: Optional[str] = None) -> None:
         print("No token to revoke.")
         return
 
-    _ensure_deps()
-    from google.oauth2.credentials import Credentials
-    from google.auth.transport.requests import Request
-
     try:
-        creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
-        if creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-
-        import urllib.request
-
+        # The token file is stored encrypted; use the shared loader rather
+        # than Credentials.from_authorized_user_file (which expects plaintext).
+        creds = load_user_credentials(email)
+        if creds is None:
+            raise ValueError("stored token is unreadable or expired")
         urllib.request.urlopen(
             urllib.request.Request(
-                f"https://oauth2.googleapis.com/revoke?token={creds.token}",
+                f"https://oauth2.googleapis.com/revoke?token={quote(creds.token or '', safe='')}",
                 method="POST",
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
             ),
@@ -794,8 +656,8 @@ def revoke(email: Optional[str] = None) -> None:
     except Exception as exc:
         print(f"Remote revocation failed (token may already be invalid): {exc}")
 
-    token_path.unlink(missing_ok=True)
-    _pending_auth_path(email).unlink(missing_ok=True)
+    remove(token_path)
+    remove(_pending_auth_path(email))
     print(f"Deleted {token_path}")
 
 
@@ -815,7 +677,6 @@ def main() -> None:
     group.add_argument("--auth-url", action="store_true", help="Print OAuth URL for user to visit")
     group.add_argument("--auth-code", metavar="CODE", help="Exchange auth code for token")
     group.add_argument("--revoke", action="store_true", help="Revoke and delete stored token")
-    group.add_argument("--install-deps", action="store_true", help="Install Python dependencies")
     parser.add_argument(
         "--email", metavar="EMAIL", default=None, help="Scope operation to a specific user's token (default: single-user path)"
     )
@@ -832,8 +693,6 @@ def main() -> None:
         exchange_auth_code(args.auth_code, email)
     elif args.revoke:
         revoke(email)
-    elif args.install_deps:
-        sys.exit(0 if install_deps() else 1)
 
 
 if __name__ == "__main__":

@@ -33,12 +33,58 @@ activates this plugin. The manifest declared below serves as the contract betwee
 this plugin and the harness: it declares metadata, dependency requirements, and
 activation behaviour that the plugin registry uses for discovery, UI rendering,
 and policy enforcement.
+
+The skill drives the external ``git`` CLI: activation checks ``requires_bins``
+and, when ``git`` is missing, runs the platform install step declared in
+``bootstrap``.
 """
 
-from encre.pluginapi import EncrePlugin, PluginManifest, PluginSource
+from typing import Any
+
+from encre.pluginapi import SkillPlugin
+
+_BOOTSTRAP: list[dict[str, Any]] = [
+    {
+        "when": "bin_missing:git",
+        "platforms": ["win32"],
+        "command": [
+            "winget",
+            "install",
+            "--id",
+            "Git.Git",
+            "--exact",
+            "--silent",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ],
+        "timeout": 600,
+    },
+    {
+        "when": "bin_missing:git",
+        "platforms": ["darwin"],
+        "command": ["brew", "install", "git"],
+        "timeout": 600,
+    },
+    {
+        "when": "bin_missing:git",
+        "platforms": ["linux"],
+        "command": [
+            "sh",
+            "-c",
+            (
+                "if command -v apt-get >/dev/null 2>&1; then "
+                "sudo apt-get update -y && sudo apt-get install -y git; "
+                "elif command -v dnf >/dev/null 2>&1; then sudo dnf install -y git; "
+                "elif command -v pacman >/dev/null 2>&1; then sudo pacman -S --noconfirm git; "
+                "else echo 'no supported package manager for git' >&2; exit 1; fi"
+            ),
+        ],
+        "timeout": 900,
+    },
+]
 
 
-def create_plugin() -> EncrePlugin:
+def create_plugin() -> SkillPlugin:
     """Return a new instance of the git-commit skill plugin.
 
     This factory function is the entry point that the Encre Agent plugin loader
@@ -52,34 +98,15 @@ def create_plugin() -> EncrePlugin:
     return _SkillPlugin()
 
 
-class _SkillPlugin(EncrePlugin):
-    """Encre Agent plugin implementation for the git-commit skill.
+class _SkillPlugin(SkillPlugin):
+    """SkillPlugin registration for ea-skill-git-commit."""
 
-    Inherits from :class:`EncrePlugin` and exposes a single ``manifest`` class
-    attribute. The manifest is the primary contract between this plugin and the
-    Encre Agent harness. It declares the skill name, display name, icon path,
-    version, description, source tier (system-default), engine version
-    requirements, tags for filtering, the list of skill identifiers provided,
-    activation events (empty because this skill is manually invoked), and
-    permissions (empty because this skill invokes git locally without requiring
-    system-level permissions).
-    """
-
-    manifest = PluginManifest(
-        name="ea-skill-git-commit",
-        display_name="Git Commit",
-        icon="assets/icon.svg",
-        version="0.5.1",
-        description="EA (Encre Agent) system-default skill: git-commit.",
-        author="Dunimd Team <dunimd@outlook.com>",
-        license="Apache-2.0",
-        homepage="https://github.com/mf2023/Encre",
-        source=PluginSource.BUNDLED,
-        tier="system-default",
-        dependencies=[],
-        engines={"encre": ">=0.5"},
-        tags=["system-default", "skill", "dev"],
-        provides_skills=["git-commit"],
-        activation_events=[],
-        permissions=[],
+    name = 'ea-skill-git-commit'
+    display_name = 'Git Commit'
+    description = (
+        'Conventional Commits workflow: analyze the diff, stage files and '
+        'create standardized git commits with the git CLI.'
     )
+    category = 'dev'
+    requires_bins = ['git']
+    bootstrap = _BOOTSTRAP
